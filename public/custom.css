@@ -2634,3 +2634,50 @@ body.eg-in-thread #welcome-screen { visibility: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .eg-reasoning-body { animation: none !important; }
 }
+
+/* ---------------------------------------------------------------------------
+   跨会话线程引用：侧栏会话拖入输入框的落点提示与反馈
+   （对应 public/thread-drop.js；对齐 DeepSeek Harness session drop 的
+   「安静态 + hover 提示」交互。） */
+.eg-thread-drop-zone {
+  position: fixed;
+  z-index: 60;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  pointer-events: none;
+}
+.eg-thread-drop-zone.eg-thread-drop-active {
+  display: flex;
+  background: hsl(var(--primary) / 0.08);
+  border: 2px dashed hsl(var(--primary) / 0.55);
+  backdrop-filter: blur(1px);
+}
+.eg-thread-drop-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px hsl(var(--primary) / 0.35);
+}
+.eg-thread-drop-hint svg {
+  width: 16px;
+  height: 16px;
+}
+/* 引用落盘后的轻量反馈：composer 短暂高亮。 */
+#message-composer.eg-thread-drop-flash {
+  animation: eg-thread-drop-flash 0.6s ease-out;
+}
+@keyframes eg-thread-drop-flash {
+  0% { box-shadow: 0 0 0 3px hsl(var(--primary) / 0.45); }
+  100% { box-shadow: 0 0 0 3px hsl(var(--primary) / 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #message-composer.eg-thread-drop-flash { animation: none !important; }
+}

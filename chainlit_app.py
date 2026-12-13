@@ -1925,6 +1925,7 @@ async def run_turn(
     edit_turn=None,
     attachments=(),
     stream_out=None,
+    referenced_threads=(),
 ):
     started = time.perf_counter()
     stream_out = stream_out if stream_out is not None else {}
@@ -2032,6 +2033,7 @@ async def run_turn(
                         code,
                         user_msg_id=msg_id,
                         attachments=attachments,
+                        referenced_threads=referenced_threads,
                     )
             if msg_id:
                 mapping[msg_id] = (
@@ -2212,6 +2214,77 @@ def prepare_message_inputs(
             else "请分析我上传的文档附件。"
         )
     return question, code, attachments
+
+
+# ---------------------------------------------------------------------------
+# 跨会话线程引用（对齐 DeepSeek Harness session-reference 的 Host 侧流程）
+# ---------------------------------------------------------------------------
+
+def resolve_thread_references(
+    question: str,
+    principal_id: str | None,
+    current_thread_id: str,
+    service,
+    context,
+):
+    """解析 question 中的 sage-thread mention 并构造 owner 校验后的快照。
+
+    返回 ``(净化后 question, 快照元组)``。校验链对齐 Harness 的
+    normalizeReferences + prepare：形状与 canonical 校验（thread_reference
+    模块）→ 考试模式禁用 → 自引用拒绝 → 去重保序 → 数量上限 → owner
+    校验（load_backend_history 的 PermissionError 即引用不属于本人）。
+    任何失败抛 ThreadReferenceError / PermissionError，由 on_message 的
+    ValueError 分支回显为友好文案（ThreadReferenceError 是 ValueError）。
+    """
+    from algosage.thread_reference import (
+        MAX_REFERENCED_THREADS,
+        ThreadReferenceError,
+        build_thread_snapshot,
+        is_exam_reference_allowed,
+        parse_thread_references,
+    )
+
+    rendered, references = parse_thread_references(question)
+    if not references:
+        return rendered, ()
+    if not principal_id:
+        raise ThreadReferenceError("请先登录后再引用自己的历史会话")
+    if not is_exam_reference_allowed(bool(context.exam_mode)):
+        raise ThreadReferenceError("考试模式下不能引用其他会话的内容")
+    # 去重保序（对齐 normalizeReferences：首次 mention 顺序为准）。
+    ordered: dict[str, str] = {}
+    for ref in references:
+        if ref.thread_id == current_thread_id:
+            raise ThreadReferenceError("不能引用当前会话自己", "THREAD_REFERENCE_SELF")
+        ordered.setdefault(ref.thread_id, ref.label)
+    if len(ordered) > MAX_REFERENCED_THREADS:
+        raise ThreadReferenceError(
+            f"一条消息最多引用 {MAX_REFERENCED_THREADS} 个会话",
+            "THREAD_REFERENCE_TOO_MANY",
+        )
+    return rendered, tuple(ordered.items())
+
+
+async def build_reference_snapshots(
+    ordered: tuple[tuple[str, str], ...],
+    principal_id: str,
+):
+    """读取每个被引用线程的历史并投影为有界快照。
+
+    load_backend_history 对 owner 不匹配抛 PermissionError（引用别人的
+    会话在此被拒）；线程不存在返回空历史——投影为空快照并在上下文里
+    保留 label，学生能看出引用的会话没有可用内容。
+    """
+    from algosage.thread_reference import build_thread_snapshot
+
+    store = get_chat_store()
+    snapshots = []
+    for thread_id, label in ordered:
+        history, _selection = await store.load_backend_history(
+            thread_id, principal_id
+        )
+        snapshots.append(build_thread_snapshot(thread_id, label, history or []))
+    return tuple(snapshots)
 
 
 _INTENT_LABELS = {
@@ -2657,6 +2730,25 @@ async def on_message(message: cl.Message) -> None:
             context_id(),
             principal_id=authenticated_principal_id(),
         )
+        # 跨会话线程引用：mention 解析（净化 question）→ 考试模式/自引用/
+        # 数量校验 → owner 校验读取被引用线程 → 投影有界快照。失败统一走
+        # 下方 ValueError 分支回显友好文案（ThreadReferenceError 是
+        # ValueError；load_backend_history 的 owner 不匹配抛 PermissionError）。
+        referenced_threads = ()
+        if "sage-thread:" in question:
+            principal_for_refs = authenticated_principal_id()
+            rendered, ordered = resolve_thread_references(
+                question,
+                principal_for_refs,
+                context_id(),
+                service,
+                context,
+            )
+            question = rendered
+            if ordered:
+                referenced_threads = await build_reference_snapshots(
+                    ordered, principal_for_refs
+                )
             # 回合开始时的连接 id：收尾时对比（见下方 socket id 变化检测）。
         socket_at_start = getattr(cl.context.session, "socket_id", None)
         # 上一轮若被中断（停止/断线/重启），它的过程步骤不会走正常收尾——
@@ -2670,6 +2762,7 @@ async def on_message(message: cl.Message) -> None:
             msg_id=message.id,
             attachments=attachments,
             stream_out=stream_out,
+            referenced_threads=referenced_threads,
         )
         streamed_reply = stream_out.get("reply")
         if response is None:
@@ -2708,7 +2801,17 @@ async def on_message(message: cl.Message) -> None:
         reply.content = f"⚠️ 输入未通过校验：{error}"
         await reply.send()
         return
-    except UsageLimitExceeded as error:
+    except PermissionError as error:
+        # 引用校验（load_backend_history 的 owner 不匹配）走这里：不得向
+        # 学生暴露内部消息细节，也不区分"不存在/非本人"。
+        reply.content = "⚠️ 只能引用你自己创建的历史会话。"
+        logger.info(
+            "thread reference ownership denied principal=%s error=%s",
+            authenticated_principal_id(),
+            error,
+        )
+        await reply.send()
+        return
         await _mask_or_reply(stream_out, reply, f"⚠️ {error}")
         await _cleanup_failed_turn_steps(stream_out)
         await _push_thread_to_watchers(context_id(), stream_out, failed=True)

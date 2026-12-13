@@ -49,6 +49,10 @@ class TutorRequest:
     # 分级辅助：学生自选的帮助等级上限（1=概念 2=方向 3=局部诊断；None=自动）。
     # 只能收紧策略判定（生效等级 = min(策略, 上限)），永不放宽。
     help_level_cap: Optional[int] = None
+    # 跨会话线程引用（ReferencedThreadSnapshot 元组）：服务端按 owner 校验
+    # 后投影的有界快照，作为本轮独立的不受信上下文随 prompt 提交，回合
+    # 结束即弃——不写入会话历史、不消耗披露预算。默认空保持旧调用兼容。
+    referenced_threads: tuple = ()
 
     @property
     def attachment_text(self) -> str:
@@ -136,3 +140,5 @@ class TutorResponse:
     audit_attempts: tuple[dict, ...] = ()
     # 思考模型的推理过程；考试学习保护模式下不返回（防止推理泄漏答案）。
     reasoning: str = ""
+    # 跨会话引用的展示元数据（label + 保留统计；不含 thread_id 与快照文本）。
+    referenced_threads_meta: tuple[dict, ...] = ()

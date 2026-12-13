@@ -324,13 +324,15 @@ class TutorService:
         question_id: str = "",
         user_msg_id: str = "",
         attachments: tuple[AttachmentPayload, ...] = (),
+        referenced_threads: tuple = (),
     ) -> TutorResponse:
         """One tutoring turn; appends the exchanged text to the session history.
 
         question_id is for internal/Harness callers. SAGE_QUESTION_ID, when set,
         binds all turns to the server's question. The history stores
         display text only (mirrors the Streamlit starter), not system prompts
-        or internal audit structures.
+        or internal audit structures. referenced_threads 是服务端已通过 owner
+        校验的有界引用快照；只进本轮 prompt，不落会话历史、不消耗披露预算。
         """
         if self.settings.question_id:
             if question_id and question_id != self.settings.question_id:
@@ -359,7 +361,12 @@ class TutorService:
             if not self.allow_policy_override:
                 context.exam_mode = self.settings.exam_mode
             response = self._respond(
-                context, question, existing_code, question_id, attachments
+                context,
+                question,
+                existing_code,
+                question_id,
+                attachments,
+                referenced_threads,
             )
             self._append_turn(
                 context, question, existing_code, user_msg_id, response, attachments
@@ -467,6 +474,7 @@ class TutorService:
         Deliberately excludes: API key, base URL, system prompts, raw user
         inputs and internal regex patterns. Nothing here is security-critical.
         """
+        referenced = getattr(response, "referenced_threads_meta", ()) or ()
         return {
             "intent": response.classification.intent.value,
             "classify_method": response.classification.method,
@@ -486,6 +494,16 @@ class TutorService:
             "model": response.model,
             "input_tokens": response.input_tokens,
             "output_tokens": response.output_tokens,
+            # 引用元数据：只含 label 与保留统计（不含 thread_id 与快照文本）。
+            "referenced_threads": [
+                {
+                    "label": item.get("label", ""),
+                    "retained_messages": item.get("retained_messages", 0),
+                    "omitted_messages": item.get("omitted_messages", 0),
+                    "truncated": item.get("truncated", False),
+                }
+                for item in referenced
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -506,6 +524,7 @@ class TutorService:
         existing_code: str,
         question_id: str = "",
         attachments: tuple[AttachmentPayload, ...] = (),
+        referenced_threads: tuple = (),
     ) -> TutorResponse:
         request = TutorRequest(
             question=question,
@@ -520,6 +539,7 @@ class TutorService:
                 if context.model_params.get("help_level_cap") is not None
                 else None
             ),
+            referenced_threads=tuple(referenced_threads),
         )
         return self._selected_tutor(context).respond(
             request,
